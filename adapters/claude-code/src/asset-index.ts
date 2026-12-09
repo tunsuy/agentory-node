@@ -3,9 +3,15 @@ import path from "node:path";
 import type { AdapterContext, AssetIndexResult } from "@agentoryhq/runtime-contract";
 import type { MemoryIndexReportItem, SessionIndexReportItem } from "@agentoryhq/shared";
 import { summarizeMemoryFile } from "./memory-summary.js";
+import { humanTextFromUserRow, type ClaudeRow } from "./human-row.js";
 
 const TITLE_MAX = 80;
-const PEEK_BYTES = 16 * 1024;
+/**
+ * 64KB (was 16KB): harness preamble rows (queue-operation/attachment/compaction
+ * summaries) can push the first human row past 16KB — a too-small peek made
+ * real conversations look title-less and unindexable.
+ */
+const PEEK_BYTES = 64 * 1024;
 
 /**
  * Claude Code rows live at ~/.claude/projects/<slug>/<uuid>.jsonl (one file
@@ -15,49 +21,11 @@ const PEEK_BYTES = 16 * 1024;
  *   / attachment / last-prompt / ai-title / queue-operation / … — skipped.
  * - user rows: message.content is a string (human), a text array (human),
  *   or a [{type:"tool_result",…}] array (tool echo — NOT human input).
- *   The authoritative human gate is origin:{kind:"human"}.
+ *   The human gate lives in human-row.ts (provenance deny-list + wrapper
+ *   stripping; the old origin.kind==="human" allow-list matched no row in
+ *   Claude Code 2.1.x and silently emptied the whole session index).
  * - sidechain rows (isSidechain:true — subagent transcripts) are excluded.
  */
-type ClaudeRow = {
-  type?: unknown;
-  cwd?: unknown;
-  timestamp?: unknown;
-  isSidechain?: unknown;
-  origin?: unknown;
-  message?: unknown;
-};
-
-function isHumanOrigin(row: ClaudeRow): boolean {
-  const origin = row.origin;
-  return !!origin && typeof origin === "object" &&
-    (origin as { kind?: unknown }).kind === "human";
-}
-
-/** Human gate: user row + non-tool_result content shape + origin.kind==="human". */
-function humanTextFromUserRow(row: ClaudeRow): string {
-  if (row.type !== "user" || row.isSidechain === true) return "";
-  if (!isHumanOrigin(row)) return "";
-  const msg = row.message;
-  if (!msg || typeof msg !== "object") return "";
-  const content = (msg as { content?: unknown }).content;
-  // tool_result arrays are tool echoes wearing a "user" type — reject.
-  if (Array.isArray(content) &&
-      content.some((b) => b && typeof b === "object" && (b as { type?: unknown }).type === "tool_result")) {
-    return "";
-  }
-  if (typeof content === "string") return content;
-  if (Array.isArray(content)) {
-    const parts: string[] = [];
-    for (const b of content) {
-      if (typeof b === "string") parts.push(b);
-      else if (b && typeof b === "object" && typeof (b as { text?: unknown }).text === "string") {
-        parts.push((b as { text: string }).text);
-      }
-    }
-    return parts.join(" ");
-  }
-  return "";
-}
 
 function cleanTitleText(text: string): string {
   return text.replace(/\s+/g, " ").trim();
@@ -146,7 +114,7 @@ export function cwdForClaudeResume(
   return fallback;
 }
 
-/** cwd field on rows is the authoritative projectPath (first row wins, 16KB-peek). */
+/** cwd field on rows is the authoritative projectPath (first row wins, 64KB-peek). */
 export function projectPathFromClaudeSessionJsonl(file: string): string | undefined {
   try {
     const fd = fs.openSync(file, "r");

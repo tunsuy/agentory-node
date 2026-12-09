@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.17] - 2026-12-09
+
+### Fixed
+
+- `@agentoryhq/adapter-claude-code` — session index/transcript human gate no longer requires `origin:{kind:"human"}`. Claude Code 2.1.x never writes that marker (observed provenance: no `origin` + `turnOrigin:"sdk"` for terminal input, `origin:{kind:"channel"}` for IM relays, `origin:{kind:"peer"}`, `origin:{kind:"task-notification"}`), so **every** session was classified as non-dialog: `asset-index` reported `sessions:[]` and transcripts were never uploaded. New shared gate (`src/human-row.ts`) is a deny-list: reject only explicit machine-notification markers (`task-notification`/`task_notification`) and machine-generated bodies (compaction summary, system-reminder-only rows); accept human/channel/peer/sdk/provenance-less rows.
+- Harness envelope stripping: `<channel …>` wrappers are unwrapped to the inner human text (envelope attributes such as `context_token` never reach the snapshot), `<system-reminder>` blocks and mid-turn injection notices are dropped.
+- Title peek window 16KB → 64KB: harness preamble rows could push the first human row past the old peek, making real conversations unindexable.
+
+### Changed
+
+- `@agentoryhq/adapter-claude-code` `TRANSCRIPT_WINDOW_MESSAGES` 40 → 200 (per maintainer ruling 2026-12-09): WeChat-channel sessions have a high tool-row ratio; 40 dialog messages covered only minutes of activity. The cursor adapter keeps its own pinned 40.
+- Workspace package version **0.1.17**.
+
 ## [0.1.6] - 2026-11-04
 
 ### Added

@@ -2,18 +2,23 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { TranscriptSnapshot } from "@agentoryhq/shared";
+import { humanTextFromUserRow, type ClaudeRow } from "./human-row.js";
 
 /**
  * Node-side Claude Code transcript capture (claude-session-index, AC-4).
  * Same discipline as the cursor adapter: read jsonl locally → filter dialog
- * rows (human gate for user rows, assistant text blocks) → mask secret-shaped
- * strings → keep the near-end window. Only the masked, windowed snapshot ever
- * leaves the machine; raw body is never logged.
+ * rows (human gate in human-row.ts for user rows, assistant text blocks) →
+ * mask secret-shaped strings → keep the near-end window. Only the masked,
+ * windowed snapshot ever leaves the machine; raw body is never logged.
  */
 
-/** 近端窗口上限（与 cursor transcript.ts 同值钉死） */
-export const TRANSCRIPT_WINDOW_MESSAGES = 40;
-/** 单条消息字符上限（同上） */
+/**
+ * 近端窗口上限（claude 通道独立可调，2026-12-09 负责人裁定 40→200：
+ * 微信通道会话工具行占比高，40 条窗口只覆盖几分钟；cursor adapter 保持
+ * 自己的 40 不动——两 adapter 本就各自钉死，不再互相引用）。
+ */
+export const TRANSCRIPT_WINDOW_MESSAGES = 200;
+/** 单条消息字符上限（与 cursor transcript.ts 同值钉死） */
 export const TRANSCRIPT_MESSAGE_MAX_CHARS = 2000;
 
 const SECRET_PATTERNS: Array<{ re: RegExp; mask: string }> = [
@@ -36,44 +41,6 @@ export function maskSecrets(text: string): string {
     out = out.replace(re, mask);
   }
   return out;
-}
-
-type ClaudeRow = {
-  type?: unknown;
-  timestamp?: unknown;
-  isSidechain?: unknown;
-  origin?: unknown;
-  message?: unknown;
-};
-
-function isHumanOrigin(row: ClaudeRow): boolean {
-  const origin = row.origin;
-  return !!origin && typeof origin === "object" &&
-    (origin as { kind?: unknown }).kind === "human";
-}
-
-/** Human gate (brief §3 陷阱): user + non-tool_result content + origin.kind==="human". */
-function humanTextFromUserRow(row: ClaudeRow): string {
-  if (row.type !== "user" || row.isSidechain === true) return "";
-  if (!isHumanOrigin(row)) return "";
-  const msg = row.message;
-  if (!msg || typeof msg !== "object") return "";
-  const content = (msg as { content?: unknown }).content;
-  if (Array.isArray(content) &&
-      content.some((b) => b && typeof b === "object" && (b as { type?: unknown }).type === "tool_result")) {
-    return "";
-  }
-  if (typeof content === "string") return content;
-  if (Array.isArray(content)) {
-    const parts: string[] = [];
-    for (const b of content) {
-      if (b && typeof b === "object" && typeof (b as { text?: unknown }).text === "string") {
-        parts.push((b as { text: string }).text);
-      }
-    }
-    return parts.join(" ");
-  }
-  return "";
 }
 
 /** Assistant rows: aggregate message.content text blocks (skip thinking/tool_use). */
