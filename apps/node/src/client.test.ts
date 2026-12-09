@@ -3,7 +3,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
-import { heartbeat, loadState, saveState } from "./client.js";
+import { PKG_VERSION } from "@agentoryhq/shared";
+import { fulfillPendingUpgrades, heartbeat, loadState, saveState } from "./client.js";
 
 /**
  * heartbeat 自愈重注册（demo 固定根令牌配套）：控制面 memory 档重启后节点记录
@@ -148,5 +149,135 @@ test("heartbeat：403 node_revoked（Owner 吊销）→ 不自愈重注册，照
     assert.equal(await heartbeat(), 1);
     assert.equal(calls.length, 1); // 只有 heartbeat，没有 register
     assert.equal(loadState()?.nodeId, "node_old");
+  })();
+});
+
+// ── node-version-upgrade：心跳带版本 + 升级通道闭环（AC-1/AC-4 节点侧） ──
+
+test("心跳 body 恒带 version（常驻/once 两路径共用 postHeartbeat，AC-4）", () => {
+  const file = tmpStateFile();
+  return withEnv(file, async () => {
+    saveState({ nodeId: "node_v", nodeToken: "nd_v", controlPlaneBaseUrl: BASE, name: "n" });
+    const bodies: unknown[] = [];
+    globalThis.fetch = (async (_url: string | URL | Request, init?: RequestInit) => {
+      if (init?.body) bodies.push(JSON.parse(String(init.body)));
+      return jsonResponse(200, { node: { id: "node_v" } });
+    }) as typeof fetch;
+    assert.equal(await heartbeat(), 0);
+    assert.equal(bodies.length, 1);
+    const body = bodies[0] as { version?: string; cursorBridge?: unknown };
+    assert.equal(body.version, PKG_VERSION);
+    // cursorBridge 缺席时不得出现在 body 里（additive，老控制面零感知）
+    assert.equal("cursorBridge" in body, false);
+  })();
+});
+
+test("升级通道：无 pending → 空转 0，只打一次 pending 拉取", () => {
+  const file = tmpStateFile();
+  return withEnv(file, async () => {
+    saveState({ nodeId: "node_u", nodeToken: "nd_u", controlPlaneBaseUrl: BASE, name: "n" });
+    const calls: string[] = [];
+    globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
+      calls.push(`${init?.method ?? "GET"} ${String(url).slice(BASE.length)}`);
+      return jsonResponse(200, { upgrade: null });
+    }) as typeof fetch;
+    assert.equal(await fulfillPendingUpgrades(), 0);
+    assert.deepEqual(calls, ["GET /v1/nodes/node_u/upgrade/pending"]);
+  })();
+});
+
+test("升级通道：有 pending → **先回报 installed 再退出**（AC-11 顺序即本 AC 核心）", () => {
+  const file = tmpStateFile();
+  return withEnv(file, async () => {
+    saveState({ nodeId: "node_u", nodeToken: "nd_u", controlPlaneBaseUrl: BASE, name: "n" });
+    const events: string[] = [];
+    let reportBody: unknown;
+    globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
+      const p = String(url).slice(BASE.length);
+      events.push(`${init?.method ?? "GET"} ${p}`);
+      if (p.endsWith("/upgrade/pending")) return jsonResponse(200, { upgrade: { version: "0.1.17" } });
+      if (p.endsWith("/upgrade/report")) {
+        reportBody = init?.body ? JSON.parse(String(init.body)) : undefined;
+        return jsonResponse(200, { ok: true });
+      }
+      return jsonResponse(404, {});
+    }) as typeof fetch;
+    const code = await fulfillPendingUpgrades({
+      // 注入执行器：单测零真安装、零出网（ADR-015 决策 4 的顺序在此断言）
+      upgrade: async (version) => ({
+        report: { version, status: "installed" as const, at: "2026-12-09T00:00:00.000Z" },
+        shouldExit: true,
+      }),
+      exit: () => {
+        events.push("exit");
+      },
+    });
+    assert.equal(code, 0);
+    const report = (reportBody as { report: { version: string; status: string } }).report;
+    assert.equal(report.version, "0.1.17");
+    assert.equal(report.status, "installed");
+    assert.deepEqual(events, [
+      "GET /v1/nodes/node_u/upgrade/pending",
+      "POST /v1/nodes/node_u/upgrade/report",
+      "exit",
+    ]);
+  })();
+});
+
+test("升级通道：failed → 回报真实原因且**不退出**（保住当前可用版本）", () => {
+  const file = tmpStateFile();
+  return withEnv(file, async () => {
+    saveState({ nodeId: "node_u2", nodeToken: "nd_u2", controlPlaneBaseUrl: BASE, name: "n" });
+    let exited = false;
+    let reportBody: unknown;
+    globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
+      const p = String(url).slice(BASE.length);
+      if (p.endsWith("/upgrade/pending")) return jsonResponse(200, { upgrade: { version: "9.9.9" } });
+      if (p.endsWith("/upgrade/report")) {
+        reportBody = init?.body ? JSON.parse(String(init.body)) : undefined;
+        return jsonResponse(200, { ok: true });
+      }
+      return jsonResponse(404, {});
+    }) as typeof fetch;
+    const code = await fulfillPendingUpgrades({
+      upgrade: async (version) => ({
+        report: { version, status: "failed" as const, error: "安装失败(exit 1): npm 404", noRetry: false },
+        shouldExit: false,
+      }),
+      exit: () => {
+        exited = true;
+      },
+    });
+    assert.equal(code, 0, "业务失败不算通道失败（同 message / github-task 口径）");
+    assert.equal((reportBody as { report: { status: string } }).report.status, "failed");
+    assert.equal(exited, false);
+  })();
+});
+
+test("升级通道：回报 POST 非 200 → 返回 1 且**不退出**（回报没落库就不许换版本）", () => {
+  const file = tmpStateFile();
+  return withEnv(file, async () => {
+    saveState({ nodeId: "node_u3", nodeToken: "nd_u3", controlPlaneBaseUrl: BASE, name: "n" });
+    let exited = false;
+    globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
+      const p = String(url).slice(BASE.length);
+      if (p.endsWith("/upgrade/pending")) return jsonResponse(200, { upgrade: { version: "0.1.17" } });
+      return jsonResponse(500, { error: "boom" });
+    }) as typeof fetch;
+    const code = await fulfillPendingUpgrades({
+      upgrade: async (version) => ({ report: { version, status: "installed" as const }, shouldExit: true }),
+      exit: () => {
+        exited = true;
+      },
+    });
+    assert.equal(code, 1);
+    assert.equal(exited, false);
+  })();
+});
+
+test("升级通道：未注册 → 2（同其他通道口径）", () => {
+  const file = tmpStateFile();
+  return withEnv(file, async () => {
+    assert.equal(await fulfillPendingUpgrades(), 2);
   })();
 });

@@ -1,8 +1,14 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import type { AlignPlan, CursorBridgeReport, PendingSkillInstall, SkillInstallReport } from "@agentoryhq/shared";
-import { controlPlaneBaseUrl } from "@agentoryhq/shared";
+import type {
+  AlignPlan,
+  CursorBridgeReport,
+  PendingNodeUpgrade,
+  PendingSkillInstall,
+  SkillInstallReport,
+} from "@agentoryhq/shared";
+import { controlPlaneBaseUrl, PKG_VERSION } from "@agentoryhq/shared";
 import { applyAlignPatch } from "./align.js";
 import { discoverAssetIndex } from "./asset-index.js";
 import { discoverAgentsWithHealth } from "./discover.js";
@@ -10,6 +16,7 @@ import { adapterForRuntime } from "./registry.js";
 import type { InvokeResult, SkillFileManifestEntry } from "@agentoryhq/runtime-contract";
 import { captureTranscriptForSourceKey } from "./transcript.js";
 import { executeGithubTask, type GithubTaskPayload } from "./github-task.js";
+import { performSelfUpgrade } from "./self-upgrade.js";
 import type { TranscriptSnapshot } from "@agentoryhq/shared";
 
 export type NodeState = {
@@ -121,10 +128,18 @@ export async function registerNode(rootToken: string, name: string): Promise<num
   return 0;
 }
 
+/**
+ * 心跳载荷。version 恒在（不走 extra 可选路径）——常驻循环走裸 `heartbeat()`、
+ * `--once` 走 `heartbeatWithCursorStatus()`，两条路径共用本函数，放这里才能保证
+ * 每轮都上报（cursorBridge 挂在 extra 上，历史上因此只在 --once 路径生效）。
+ */
 async function postHeartbeat(st: NodeState, extra?: { cursorBridge?: CursorBridgeReport }) {
   return api("POST", `/v1/nodes/${st.nodeId}/heartbeat`, {
     token: st.nodeToken,
-    ...(extra?.cursorBridge ? { body: { cursorBridge: extra.cursorBridge } } : {}),
+    body: {
+      version: PKG_VERSION,
+      ...(extra?.cursorBridge ? { cursorBridge: extra.cursorBridge } : {}),
+    },
   });
 }
 
@@ -567,5 +582,66 @@ export async function fulfillPendingSkillInstalls(): Promise<number> {
   console.log(
     JSON.stringify({ pending: pending.length, installed, skipped, failed, integrity }, null, 2),
   );
+  return 0;
+}
+
+/**
+ * 节点运行时自升级通道（node-version-upgrade · ADR-015，第 10 个 daemon 通道）。
+ *
+ * 骨架同 fulfillPendingSkillInstalls：拉 pending → 本地执行 → 回流结果。差异在
+ * 「执行」会替换本进程正在跑的代码，故顺序严格（决策 4）：
+ *   ① performSelfUpgrade 装 + 自验（不合规/权限不足/自验失败 → 不重启，保当前版本）
+ *   ② **先** POST report（控制面必须知道结果，不允许「装了但没人知道」）
+ *   ③ report 200 且 shouldExit 才退出进程，交 supervisor（systemd Restart=always）
+ *      拉起新版本；无 supervisor 时节点侧不退出，回报 installed-restart-required。
+ *
+ * 回流失败 → 返回 1（通道失败），本进程**不退出**，下周期重试；重跑是幂等的
+ * （已在目标版本 → performSelfUpgrade 直接 installed，零副作用）。
+ */
+export async function fulfillPendingUpgrades(
+  deps: { exit?: (code: number) => void; upgrade?: typeof performSelfUpgrade } = {},
+): Promise<number> {
+  const st = loadState();
+  if (!st) {
+    console.error("not registered; run: agentory-node register --token <root>");
+    return 2;
+  }
+  const { status, body } = await api("GET", `/v1/nodes/${st.nodeId}/upgrade/pending`, {
+    token: st.nodeToken,
+  });
+  if (status !== 200) {
+    console.error(status, JSON.stringify(body));
+    return 1;
+  }
+  const pending = (body?.upgrade ?? null) as PendingNodeUpgrade | null;
+  if (!pending || !pending.version) {
+    console.log(JSON.stringify({ pending: 0 }, null, 2));
+    return 0;
+  }
+  const outcome = await (deps.upgrade ?? performSelfUpgrade)(pending.version);
+  const res = await api("POST", `/v1/nodes/${st.nodeId}/upgrade/report`, {
+    token: st.nodeToken,
+    body: { report: outcome.report },
+  });
+  console.log(
+    JSON.stringify(
+      {
+        pending: 1,
+        target: outcome.report.version,
+        status: outcome.report.status,
+        reported: res.status === 200 ? 1 : 0,
+      },
+      null,
+      2,
+    ),
+  );
+  if (res.status !== 200) {
+    console.error(res.status, JSON.stringify(res.body));
+    return 1;
+  }
+  if (outcome.shouldExit) {
+    // 回报已落库，交 supervisor 拉起新版本（无 supervisor 的路径不会走到这里）
+    (deps.exit ?? ((code: number) => process.exit(code)))(0);
+  }
   return 0;
 }

@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.19] - 2026-12-10
+
+### Added
+
+- **Node runtime self-upgrade** (`node-version-upgrade`, control-plane counterpart in the private repo · ADR-015):
+  - Every heartbeat now carries the node's own `version` (`PKG_VERSION`) — placed in `postHeartbeat` itself (not the `extra` arg) so both the resident loop and `--once` report it (avoids the `cursorBridge`-only-on-`--once` shape trap).
+  - New daemon channel `self-upgrade` (10th): `GET /v1/nodes/:id/upgrade/pending` → local install → `POST .../upgrade/report`. Strict order: **report first, exit second**; a failed report never exits.
+  - New CLI: `agentory-node self-upgrade <version> [--dry-run]`, `agentory-node self-upgrade --pending`.
+  - Security boundaries: the control plane only ever sends a version number (strict semver allow-list; injection-shaped input is rejected with zero execution). Package name / registry / command shape come from the node's own env `AGENTORY_NODE_INSTALL_CMD` (default `npm install -g @agentoryhq/node@{version}`). Zero privilege escalation — unwritable npm prefix fails honestly with a copy-pasteable manual command. Post-install self-verification (`agentory-node version`) must match the target or the node does not restart. No supervisor detected (systemd) → reports `installed-restart-required` and keeps running.
+  - Execution via `execFile` (no shell) with a 300s timeout and maxBuffer cap; runner/probes fully injectable for tests.
+- `@agentoryhq/shared`: `NodeRecord.version`, `NodeHeartbeatBody`, `PendingNodeUpgrade`, `NodeUpgradeReport` (tri-state `installed | installed-restart-required | failed`), `NodeUpgradeRow`, `NODE_VERSION_RE` / `parseNodeVersion`, `derivePendingNodeUpgrade` / `pendingUpgradeForNode` (derived-pending pure functions, same shape as `derivePendingSkillInstalls`).
+
+### Changed
+
+- OSS `package.json` test list is now **derived by scanning `src/*.test.ts`** at export time (was a hand-maintained list that had silently rotted — `client.test.ts`, `cli.test.ts`, `daemon.test.ts`, cursor `discover.test.ts` were never run by CI). New test files can no longer be forgotten.
+- Versions jump 0.1.16 → 0.1.19 on npm: 0.1.17/0.1.18 existed only in git (0.1.17 = the human-gate fix below; 0.1.18 was an abandoned direct-to-OSS branch, superseded by the private-repo SSOT flow) and were never published.
+
+### Fixed
+
+- **PKG_VERSION drift**: the hand-written constant lagged the package versions (0.1.16 vs 0.1.17), making `agentory-node version` lie. New `packages/shared/src/version.test.ts` gate: the constant must equal the root `package.json` version and all five packages must stay in lockstep (skips the lockstep leg in the private monorepo where package.json versions are placeholders).
+
 ## [0.1.17] - 2026-12-09
 
 ### Fixed
@@ -18,7 +39,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - `@agentoryhq/adapter-claude-code` `TRANSCRIPT_WINDOW_MESSAGES` 40 → 200 (per maintainer ruling 2026-12-09): WeChat-channel sessions have a high tool-row ratio; 40 dialog messages covered only minutes of activity. The cursor adapter keeps its own pinned 40.
-- Workspace package version **0.1.17**.
 
 ## [0.1.6] - 2026-11-04
 
