@@ -41,6 +41,38 @@ function humanRow(text: string): Record<string, unknown> {
   });
 }
 
+/** Claude Code 2.1.x 终端/SDK 输入:user 行无 origin 字段,turnOrigin:"sdk"。 */
+function sdkRow(text: string): Record<string, unknown> {
+  return row({
+    type: "user",
+    turnOrigin: "sdk",
+    promptSource: "sdk",
+    message: { role: "user", content: text },
+  });
+}
+
+/** IM 通道转达(微信等):origin.kind:"channel",人话包在 <channel …> 信封里。 */
+function channelRow(inner: string): Record<string, unknown> {
+  return row({
+    type: "user",
+    origin: { kind: "channel", server: "wechat-channel" },
+    message: {
+      role: "user",
+      content: `<channel source="wechat-channel" user_id="u_1" context_token="AARz${"T".repeat(60)}">${inner}</channel>`,
+    },
+  });
+}
+
+/** 后台任务完成通知:origin.kind:"task-notification" —— 机器行,永远不算人话。 */
+function taskNotificationRow(text: string): Record<string, unknown> {
+  return row({
+    type: "user",
+    origin: { kind: "task-notification" },
+    turnOrigin: "task_notification",
+    message: { role: "user", content: text },
+  });
+}
+
 function writeSession(home: string, slug: string, file: string, rows: unknown[]): string {
   const target = path.join(home, ".claude", "projects", slug, file);
   fs.mkdirSync(path.dirname(target), { recursive: true });
@@ -158,6 +190,57 @@ test("indexClaudeSessions skips jsonl without any human row (not an indexable co
   }
 });
 
+// ── schema-drift 回归(2026-12-09 生产事故):Claude Code 2.1.x 不再写 origin.kind==="human" ──
+
+test("indexClaudeSessions indexes 2.1.x sessions: sdk rows (no origin field) + channel rows (envelope unwrapped)", () => {
+  const home = makeHome();
+  try {
+    // 终端/SDK 会话:user 行没有 origin 字段(旧门在这里全灭 → sessions:[])
+    const sdk = writeSession(home, "slug-a", "aaaa0000-0000-0000-0000-000000000001.jsonl", [
+      { type: "mode", mode: "default" },
+      { type: "queue-operation", operation: "enqueue" },
+      sdkRow("修复登录页报错"),
+    ]);
+    // 微信通道会话:origin.kind="channel",标题取信封内人话而非 <channel …> 壳
+    const chan = writeSession(home, "slug-b", "aaaa0000-0000-0000-0000-000000000002.jsonl", [
+      channelRow("好了吗"),
+    ]);
+    // 纯后台通知会话:只有 task-notification + assistant → 不算可索引对话
+    const notif = writeSession(home, "slug-c", "aaaa0000-0000-0000-0000-000000000003.jsonl", [
+      taskNotificationRow("[SYSTEM NOTIFICATION] background task done"),
+      row({ type: "assistant", message: { role: "assistant", content: [{ type: "text", text: "ok" }] } }),
+    ]);
+    const out = indexClaudeSessions({ homeDir: home, cwd: home });
+    assert.equal(out.sessions.length, 2);
+    const titles = new Map(out.sessions.map((s) => [s.sourceKey, s.displayName]));
+    assert.equal(titles.get(`claude-session:${sdk}`), "修复登录页报错");
+    assert.equal(titles.get(`claude-session:${chan}`), "好了吗");
+    assert.equal(titles.has(`claude-session:${notif}`), false);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("title skips machine-generated user bodies (system-reminder-only / compaction summary)", () => {
+  const home = makeHome();
+  try {
+    const jsonl = writeSession(home, "slug", "bbbb0000-0000-0000-0000-000000000001.jsonl", [
+      row({ type: "user", message: { role: "user", content: "<system-reminder>harness note</system-reminder>" } }),
+      row({
+        type: "user",
+        message: {
+          role: "user",
+          content: "This session is being continued from a previous conversation that ran out of context. Summary: …",
+        },
+      }),
+      sdkRow("真实的第一句人话"),
+    ]);
+    assert.equal(titleFromClaudeSessionJsonl(jsonl), "真实的第一句人话");
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
 test("cwdForClaudeResume: 续聊优先会话 jsonl 内 cwd，目录不存在则 fallback", () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "agy-cwd-resume-"));
   const proj = path.join(home, "my-proj");
@@ -228,11 +311,15 @@ test("captureTranscriptSnapshot: human gate, sidechain/tool_result exclusion, ma
         type: "user",
         message: { role: "user", content: [{ type: "tool_result", content: "tool echo body" }] },
       }),
-      // user row without human origin — excluded
+      // machine notification row — excluded (the ONLY user rows the gate rejects)
+      taskNotificationRow("bg-task-noise completed"),
+      // no-origin user row = pre-2.1 schema human input — INCLUDED (old gate wrongly dropped these)
       row({
         type: "user",
-        message: { role: "user", content: "no-origin text" },
+        message: { role: "user", content: "legacy no-origin text" },
       }),
+      // channel envelope — inner human text kept, envelope attrs (context_token) stripped
+      channelRow("envelope inner words"),
       // sidechain assistant — excluded
       row({
         type: "assistant",
@@ -254,17 +341,22 @@ test("captureTranscriptSnapshot: human gate, sidechain/tool_result exclusion, ma
     const snap = captureTranscriptSnapshot(jsonl, new Date("2026-10-30T12:00:00.000Z"));
     assert.ok(snap);
     assert.equal(snap.sourceKey, `claude-session:${jsonl}`);
-    assert.equal(snap.messages.length, 2);
+    assert.equal(snap.messages.length, 4);
     assert.equal(snap.messages[0].role, "user");
     assert.equal(snap.messages[0].text.includes("sk-abcdef"), false);
     assert.ok(snap.messages[0].text.includes("sk-••••••••"));
-    assert.equal(snap.messages[1].role, "assistant");
-    assert.ok(snap.messages[1].text.length <= TRANSCRIPT_MESSAGE_MAX_CHARS + 1);
-    assert.ok(snap.messages[1].text.endsWith("…"));
-    // tool echo / non-human / sidechain / non-dialog rows never appear
+    assert.equal(snap.messages[1].text, "legacy no-origin text");
+    // 信封剥离:只留人话,context_token / 信封属性永不出机
+    assert.equal(snap.messages[2].text, "envelope inner words");
+    assert.ok(!snap.messages[2].text.includes("AARz"));
+    assert.ok(!snap.messages[2].text.includes("context_token"));
+    assert.equal(snap.messages[3].role, "assistant");
+    assert.ok(snap.messages[3].text.length <= TRANSCRIPT_MESSAGE_MAX_CHARS + 1);
+    assert.ok(snap.messages[3].text.endsWith("…"));
+    // tool echo / machine notification / sidechain / non-dialog rows never appear
     const joined = snap.messages.map((m) => m.text).join(" ");
     assert.ok(!joined.includes("tool echo"));
-    assert.ok(!joined.includes("no-origin"));
+    assert.ok(!joined.includes("bg-task-noise"));
     assert.ok(!joined.includes("subagent"));
     assert.equal(snap.truncated, false);
     assert.equal(snap.capturedAt, "2026-10-30T12:00:00.000Z");
