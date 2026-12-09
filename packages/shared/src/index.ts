@@ -1,4 +1,4 @@
-export const PKG_VERSION = "0.1.16";
+export const PKG_VERSION = "0.1.18";
 
 export const DEFAULT_API_PORT = 8787;
 export const DEFAULT_CONSOLE_PORT = 5173;
@@ -135,6 +135,48 @@ export type SkillInstallRow = SkillInstallReport & {
 
 /** 节点安装通道拉取条目：desired 中带 skillhub 来源、该节点尚未装成的技能。 */
 export type PendingSkillInstall = { name: string; slug: string; version?: string };
+
+/**
+ * 节点运行时自升级（node-version-upgrade · ADR-014）。
+ *
+ * wire 上**只有版本号**：包名 / registry / 安装命令形状永不来自控制面
+ * （决策 1-2）。节点侧对 version 走 NODE_VERSION_RE 严格白名单，不合规直接拒。
+ */
+export type PendingNodeUpgrade = {
+  /** 目标语义化版本（严格 x.y.z[-prerelease]）。 */
+  version: string;
+  /** 下发时刻（ISO），供节点侧新鲜度判断与审计。 */
+  requestedAt?: string;
+};
+
+/**
+ * 升级结果回报。
+ * - `installed`：装好 + 自验版本相符 + 已回报，随后进程优雅退出交 supervisor 拉起
+ * - `installed-restart-required`：装好但探测不到 supervisor（无 systemd），**不自动退出**，
+ *   需人工重启才生效（决策 5：宁少一步自动化，不让无守护的节点直接失联）
+ * - `failed`：任一环节失败（error 必填真实原因；权限不足须附可复制的人工命令）
+ */
+export type NodeUpgradeStatus = "installed" | "installed-restart-required" | "failed";
+
+export type NodeUpgradeReport = {
+  version: string;
+  status: NodeUpgradeStatus;
+  /** 失败/待重启的可读原因（节点侧脱敏，无凭据无正文）。 */
+  error?: string;
+  /**
+   * 不可自动重试类失败（权限不足 / 版本号非法）：控制面不自动重发，需人工
+   * 改环境或改期望版本。语义同 SkillInstallReport.integrity 的「不自动重试」。
+   */
+  noRetry?: boolean;
+  at?: string;
+};
+
+/** 升级状态存储行：按 (workspace, node) 唯一（一个节点同时只有一个升级意图）。 */
+export type NodeUpgradeRow = NodeUpgradeReport & {
+  workspaceId: string;
+  nodeId: string;
+  updatedAt: string;
+};
 
 /** 规则发现上报条目：只报名字与内容 hash，正文不上传（会话流索引只读口径不变）。hash 契约 = sha256(body UTF-8 字节) hex。 */
 export type LiveRuleBinding = { name: string; contentHash?: string };
@@ -350,7 +392,84 @@ export type NodeRecord = {
   revokedAt: string | null;
   /** 最近一次随心跳上报的 Cursor 桥状态；缺省 = 老节点未上报或非 macOS。 */
   cursorBridge?: CursorBridgeReport | null;
+  /**
+   * 节点自报的 agentory-node 运行时版本（PKG_VERSION）；缺省/null = 老节点
+   * 未上报（additive：absent = legacy node payload，控制面不得当成「已是最新」）。
+   */
+  version?: string | null;
+  /**
+   * 以下三个字段由控制面填充（Owner 的升级意图与最近结果），节点侧只读不用。
+   * 放在同一 wire 类型里是为了两仓 shared 保持逐字一致，减少导出时的漂移面。
+   */
+  /** Owner 期望该节点运行的版本；null = 未下发升级（升级永远是显式动作）。 */
+  desiredVersion?: string | null;
+  /** 最近一次升级结果（节点回报）；null = 从未升级过。 */
+  upgrade?: NodeUpgradeRow | null;
+  /** 最近一次下发升级的时刻（ISO）；null = 无升级意图。 */
+  upgradeRequestedAt?: string | null;
 };
+
+/**
+ * 心跳载荷（node → 控制面，单向只读）。version 恒在；cursorBridge 仅 macOS
+ * 且探测成功时带。控制面据此展示与「是否落后」判定，绝不回写节点。
+ */
+export type NodeHeartbeatBody = {
+  version?: string;
+  cursorBridge?: CursorBridgeReport;
+};
+
+/** 心跳 version 字段形状闸：仅接受 `x.y.z` 或 `x.y.z-prerelease`，其余视为缺席。 */
+export const NODE_VERSION_RE = /^\d+\.\d+\.\d+(?:-[\w.]+)?$/;
+
+export function parseNodeVersion(v: unknown): string | null {
+  if (typeof v !== "string") return null;
+  const s = v.trim();
+  return NODE_VERSION_RE.test(s) ? s : null;
+}
+
+/**
+ * 派生节点升级 pending（ADR-014 决策 9：派生而非独立队列表，同
+ * derivePendingSkillInstalls 形状，memory + PG 双后端共享纯函数）。
+ *
+ * - 无期望版本 → 无 pending（升级永远是显式动作，决策 6）
+ * - 期望版本与节点当前版本相同 → 幂等跳过（AC-13）
+ * - 期望版本非法（不过白名单）→ 无 pending（不派发注定失败的指令）
+ * - 上次结果 installed* → 已完成，不再派发（除非期望版本又变了）
+ * - 上次 failed 且 noRetry（权限/非法版本）→ 不自动重试，需人工改环境或改期望
+ * - 上次 failed 且瞬态（网络等）→ 下周期自动重试
+ */
+export function derivePendingNodeUpgrade(input: {
+  desiredVersion?: string | null;
+  currentVersion?: string | null;
+  lastResult?: { version?: string | null; status?: NodeUpgradeStatus | null; noRetry?: boolean | null } | null;
+}): PendingNodeUpgrade | null {
+  const desired = parseNodeVersion(input.desiredVersion ?? undefined);
+  if (!desired) return null;
+  if (input.currentVersion && input.currentVersion === desired) return null;
+  const last = input.lastResult;
+  if (last && last.version === desired) {
+    if (last.status === "installed" || last.status === "installed-restart-required") return null;
+    if (last.status === "failed" && last.noRetry === true) return null;
+  }
+  return { version: desired };
+}
+
+/**
+ * 从节点行直接派生升级 pending（控制面路由用）：把 NodeRecord 的字段名
+ * （version / upgrade）映射到 derivePendingNodeUpgrade 的入参形状，
+ * 避免调用方手抄字段名写错（currentVersion vs version 是易错点）。
+ */
+export function pendingUpgradeForNode(node: {
+  desiredVersion?: string | null;
+  version?: string | null;
+  upgrade?: NodeUpgradeRow | null;
+}): PendingNodeUpgrade | null {
+  return derivePendingNodeUpgrade({
+    desiredVersion: node.desiredVersion ?? null,
+    currentVersion: node.version ?? null,
+    lastResult: node.upgrade ?? null,
+  });
+}
 
 /** Cursor IDE 桥接状态（节点侧检测、随心跳上报；控制面只读展示，绝不回写节点）。 */
 export type CursorBridgeReport = {

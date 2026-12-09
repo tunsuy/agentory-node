@@ -4,7 +4,8 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { PKG_VERSION, controlPlaneBaseUrl, jsonHealth } from "@agentoryhq/shared";
 import { detectCursorBridge, installCursorBridge, uninstallCursorBridge } from "@agentoryhq/adapter-cursor";
 import { resolveBridgeExtensionDir } from "./cursor-bridge.js";
-import { applyPendingAligns, fulfillPendingTranscripts, heartbeat, registerNode, reportAssetIndex, reportDiscovery } from "./client.js";
+import { applyPendingAligns, fulfillPendingTranscripts, fulfillPendingUpgrades, heartbeat, registerNode, reportAssetIndex, reportDiscovery } from "./client.js";
+import { buildInstallArgv, performSelfUpgrade } from "./self-upgrade.js";
 import { discoverAssetIndex } from "./asset-index.js";
 import { discoverAgents } from "./discover.js";
 import { runDaemon } from "./daemon.js";
@@ -67,6 +68,34 @@ export async function runCli(argv: string[]): Promise<number> {
   if (cmd === "daemon") {
     return runDaemon({ once: argv.includes("--once") });
   }
+  if (cmd === "self-upgrade") {
+    // 手工升级入口（运维/冒烟用）：
+    //   agentory-node self-upgrade <version>      装 + 自验 + 按需重启
+    //   agentory-node self-upgrade <version> --dry-run  只打印将执行的命令，零副作用
+    //   agentory-node self-upgrade --pending      走控制面 pending 通道（同 daemon）
+    const version = argv[3] && !argv[3].startsWith("--") ? argv[3] : undefined;
+    if (argv.includes("--pending")) {
+      return fulfillPendingUpgrades();
+    }
+    if (!version) {
+      console.error("usage: agentory-node self-upgrade <version> [--dry-run] | --pending");
+      return 2;
+    }
+    if (argv.includes("--dry-run")) {
+      const { cmd: bin, args } = buildInstallArgv(version);
+      console.log(JSON.stringify({ dryRun: true, version, cmd: bin, args }, null, 2));
+      return 0;
+    }
+    const outcome = await performSelfUpgrade(version);
+    console.log(JSON.stringify(outcome.report, null, 2));
+    if (outcome.shouldExit) {
+      // CLI 手工路径：本进程退出**不等于** daemon 生效——常驻 daemon 仍在内存里跑旧代码。
+      // 诚实提示人工重启，不假装已完成（daemon 通道路径才由 supervisor 自动拉起）。
+      console.error("已安装并通过自验；常驻 daemon 需重启才生效：sudo systemctl restart agentory-node");
+      return 0;
+    }
+    return outcome.report.status === "failed" ? 1 : 0;
+  }
   if (cmd === "cursor-bridge") {
     const action = argv[3] ?? "status";
     const extensionSourceDir = resolveBridgeExtensionDir();
@@ -88,7 +117,7 @@ export async function runCli(argv: string[]): Promise<number> {
     console.error("usage: agentory-node cursor-bridge <status|install|uninstall>");
     return 2;
   }
-  console.error("usage: agentory-node <version|ping|register|heartbeat|discover|asset-index|align|transcript|daemon|cursor-bridge [status|install|uninstall] [--once]>");
+  console.error("usage: agentory-node <version|ping|register|heartbeat|discover|asset-index|align|transcript|daemon|self-upgrade <version>|cursor-bridge [status|install|uninstall] [--once]>");
   return 2;
 }
 

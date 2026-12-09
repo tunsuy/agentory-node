@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.18] - 2026-12-09
+
+### Added
+
+- **节点运行时自升级**（`node-version-upgrade`，控制面侧同名 feature）：
+  - 心跳恒带 `version`（`PKG_VERSION`）——放在 `postHeartbeat` 本体而非 extra，常驻循环与 `--once` 两条路径都上报（修掉 `cursorBridge` 只在 `--once` 路径生效的既存形态坑）。
+  - 新 daemon 通道 `self-upgrade`（第 10 通道）：`GET /v1/nodes/:id/upgrade/pending` 拉取 → 本地安装 → `POST .../upgrade/report` 回报。顺序严格「先回报后退出」。
+  - 新 CLI：`agentory-node self-upgrade <version> [--dry-run]`、`agentory-node self-upgrade --pending`。
+  - 安全边界（ADR-014）：wire 只传版本号（严格 semver 白名单，注入形状直接拒且零执行）；包名/命令形状由本机 env `AGENTORY_NODE_INSTALL_CMD` 授权（缺省 `npm install -g @agentoryhq/node@{version}`），控制面永不可指定命令；零提权（权限不足 → 诚实 failed + 可复制人工命令）；装完先跑 `version` 自验，不符则不重启；探测不到 supervisor（systemd）则回报 `installed-restart-required` 且进程不退出。
+  - 执行走 `execFile`（零 shell）+ 300s 超时 + maxBuffer 帽；runner/探测器全可注入。
+- `@agentoryhq/shared`：`NodeRecord.version`、`NodeHeartbeatBody`、`PendingNodeUpgrade`、`NodeUpgradeReport`（三态 `installed | installed-restart-required | failed`）、`NodeUpgradeRow`、`NODE_VERSION_RE` / `parseNodeVersion`、`derivePendingNodeUpgrade` / `pendingUpgradeForNode`（派生式 pending 纯函数，同 `derivePendingSkillInstalls` 形状）。
+
+### Fixed
+
+- **版本 SSOT 漂移**：`PKG_VERSION` 手写常量停在 0.1.16 而各 `package.json` 已 0.1.17（0.1.17 发版时漏改），导致 `agentory-node version` 谎报。新增 `packages/shared/src/version.test.ts` 机械闸：常量必须等于根 `package.json` 且五包锁步，漂移即测试红。
+- `packages/shared/dist/version.test.js` / `apps/node/dist/client.test.js` / `self-upgrade.test.js` 登记进根 `npm test` 清单——`client.test.ts` 此前**从未被 CI 运行过**（清单遗漏）。
+
 ## [0.1.17] - 2026-12-09
 
 ### Fixed
