@@ -69,7 +69,29 @@ Useful commands:
 | `agentory-node align` | Apply confirmed align plans |
 | `agentory-node asset-index` | Report session/memory metadata index |
 | `agentory-node daemon [--once]` | Heartbeat + channels on a schedule |
+| `agentory-node self-upgrade <version> [--dry-run]` | Install a pinned runtime version, self-verify, then let your supervisor restart |
+| `agentory-node self-upgrade --pending` | Run the control-plane upgrade channel once (same as the daemon's `self-upgrade` channel) |
 | `agentory-node --help` | Full usage |
+
+### Runtime upgrades
+
+The daemon reports its own version with every heartbeat, so the control plane can show
+which nodes are behind and offer an explicit upgrade. Upgrades are pull-based: the node
+polls `GET /v1/nodes/:id/upgrade/pending`, installs, self-verifies with
+`agentory-node version`, reports the result, and only then exits so a supervisor
+(`systemd` with `Restart=always`) brings the new version up.
+
+Two constraints by design:
+
+- **The control plane only ever sends a version number.** The package name, registry and
+  command shape come from the node itself — override with `AGENTORY_NODE_INSTALL_CMD`
+  (use `{version}` as the placeholder). A machine whose npm global prefix needs root
+  should set e.g. `AGENTORY_NODE_INSTALL_CMD="sudo -n npm install -g @agentoryhq/node@{version}"`
+  with a matching sudoers allowlist entry. The node never escalates privileges on its own;
+  if the prefix is not writable it reports a real failure plus the exact manual command.
+- **No supervisor, no auto-restart.** Without systemd (or `INVOCATION_ID`) the node
+  reports `installed-restart-required` and keeps running, rather than exiting and
+  leaving the node offline.
 
 ## Packages
 
