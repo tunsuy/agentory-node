@@ -75,8 +75,8 @@ export function assetIndexSha(index: unknown): string {
   return createHash("sha256").update(JSON.stringify(index)).digest("hex");
 }
 
-/** Daemon-owned state (last reported index sha), persisted next to node.json. */
-type DaemonState = { lastIndexSha?: string };
+/** Daemon-owned state (last reported index sha + 上报时的 nodeId), persisted next to node.json. */
+type DaemonState = { lastIndexSha?: string; lastIndexNodeId?: string };
 
 function daemonStateFile(): string {
   return process.env.AGENTORY_NODE_STATE
@@ -102,16 +102,29 @@ function saveDaemonState(state: DaemonState): void {
 
 const daemonState: DaemonState = loadDaemonState();
 
+/**
+ * sha 去重必须与 nodeId 绑定（2026-12-10 生产判例）：memory 档控制面重启清空
+ * 数据后,节点自愈重注册拿到**新 nodeId**,但本地索引内容 sha 未变 → 旧实现
+ * 永远「unchanged, skip」,会话/记忆/交付物索引永不重报——注册自愈了,索引
+ * 没自愈(控制台整页空白)。nodeId 变化即缓存失效,强制全量重报。
+ * 纯函数便于回归测试；nodeId 未知(未注册)视为已变 → 走上报拿真实错误。
+ */
+export function indexUnchanged(state: DaemonState, sha: string, nodeId: string | undefined): boolean {
+  return !!nodeId && state.lastIndexSha === sha && state.lastIndexNodeId === nodeId;
+}
+
 /** Report the index only when its content hash changed since last report (AC-3). */
 export async function reportAssetIndexIfChanged(): Promise<number> {
   const sha = assetIndexSha(discoverAssetIndex());
-  if (daemonState.lastIndexSha === sha) {
+  const nodeId = loadState()?.nodeId;
+  if (indexUnchanged(daemonState, sha, nodeId)) {
     logLine(console.log, "asset-index", "unchanged, skip", { sha: sha.slice(0, 12) });
     return 0;
   }
   const code = await reportAssetIndex();
   if (code === 0) {
     daemonState.lastIndexSha = sha;
+    daemonState.lastIndexNodeId = nodeId;
     saveDaemonState(daemonState);
   }
   return code;
