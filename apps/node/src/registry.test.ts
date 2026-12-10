@@ -16,6 +16,7 @@ const CAPABILITY_METHODS: Record<AdapterCapability, readonly string[]> = {
   installSkills: ["installSkills"],
   indexSessions: ["indexSessions"],
   readTranscript: ["transcriptFileForSourceKey", "captureTranscriptSnapshot"],
+  readArtifacts: ["captureArtifact"],
   /** 控制面侧导出（handoff snapshot），无 adapter 方法。 */
   handoffExport: [],
   invoke: ["invoke"],
@@ -29,6 +30,7 @@ const METHOD_CAPABILITY: Record<string, AdapterCapability> = {
   indexSessions: "indexSessions",
   transcriptFileForSourceKey: "readTranscript",
   captureTranscriptSnapshot: "readTranscript",
+  captureArtifact: "readArtifacts",
   invoke: "invoke",
   invokeIde: "invokeIde",
 };

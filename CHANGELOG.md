@@ -7,6 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.20] - 2026-12-10
+
+### Added
+
+- **Session deliverables** (`session-deliverables`, control-plane counterpart in the private repo): the control plane can now list, preview and download files an agent wrote during a session.
+  - Discovery: the node parses `tool_use` rows (`Write`/`Edit`/`MultiEdit`/`NotebookEdit`) from session jsonl and reports **metadata only** (path label, size, mtime, sha256 prefix, kind) via the existing asset-index channel. Directory scanning is never performed — the retrievable set equals exactly what the session itself recorded.
+  - Retrieval (pull model, same shape as transcripts): Owner request → queue → the node picks it up **in the same transcript-channel tick** (no new daemon channel), reads the file, and reports it back; content transits a control-plane in-memory staging pool only (take-and-delete + 10min TTL + 32MB cap, never persisted).
+  - Red lines: magic-bytes check before extension (ELF/MZ/Mach-O refused), symlinks refused, non-allowlisted extensions refused, text >1MB / binary >10MB refused — all with human-readable reasons. Text is secret-masked (`maskSecrets`) before leaving the node; binaries transfer as-is (honestly disclosed: no binary scrubbing).
+  - Path fence, two gates: the control plane only accepts sourceKeys the node itself indexed (injected paths 404 and never reach a node); the node re-verifies the path is in that session's tool_use record. Unsolicited reports are dropped (defense in depth).
+  - New adapter capability `readArtifacts` + `captureArtifact` method (bidirectional registry gate registered).
+- `@agentoryhq/shared`: `ArtifactKind`, `ArtifactIndexReportItem`, `ArtifactIndexEntry`, `ArtifactFetchResult`, `ArtifactStaged` and the red-line constants (text 1MB / preview 64KB / binary 10MB / report body 14MB / staging pool 32MB / TTL 10min / 20 per session / 32MB jsonl scan cap).
+
+### Changed
+
+- `AssetIndexResult` gains an optional `artifacts` field (additive; old adapters unaffected).
+- The node's artifact results are reported **one POST per artifact** (single-item base64 ≤ ~13.3MB always fits the control plane's 14MB body gate; batching could exceed it with several large files and wedge requests into an infinite retry).
+
+### Fixed
+
+- Control-plane hardening shipped alongside (private repo): `readJsonLimited` streaming body cap → 413 on the artifacts report endpoint (an oversized body is never fully buffered).
+
+### Notes
+
+- npm goes 0.1.16 → 0.1.20: 0.1.17/0.1.18/0.1.19 existed in git only and were never published (0.1.19 = the node self-upgrade release; both features ship together in 0.1.20).
+
 ## [0.1.19] - 2026-12-10
 
 ### Added

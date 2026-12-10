@@ -3,9 +3,18 @@ import path from "node:path";
 import type { AdapterContext, AssetIndexResult } from "@agentoryhq/runtime-contract";
 import type { MemoryIndexReportItem, SessionIndexReportItem } from "@agentoryhq/shared";
 import { summarizeMemoryFile } from "./memory-summary.js";
+import { indexSessionArtifacts } from "./deliverables.js";
+import type { ArtifactIndexReportItem } from "@agentoryhq/shared";
 import { humanTextFromUserRow, type ClaudeRow } from "./human-row.js";
 
 const TITLE_MAX = 80;
+/**
+ * 交付物扫描会话数上限（session-deliverables 成本闸）：artifact 发现要整读
+ * jsonl 解析 tool_use 行，比 64KB title-peek 贵得多；Host 侧每 Agent 只上报
+ * 最近 10 条会话（SESSIONS_PER_AGENT_MAX），故这里只扫排序后最新 10 个——
+ * 更老的会话扫了也会被裁掉，纯浪费 IO。
+ */
+const ARTIFACT_SCAN_SESSIONS_MAX = 10;
 /**
  * 64KB (was 16KB): harness preamble rows (queue-operation/attachment/compaction
  * summaries) can push the first human row past 16KB — a too-small peek made
@@ -242,5 +251,17 @@ export function indexClaudeSessions(ctx: AdapterContext): AssetIndexResult {
 
   sessions.sort((a, b) => (a.updatedAt < b.updatedAt ? 1 : a.updatedAt > b.updatedAt ? -1 : 0));
   memories.sort((a, b) => (a.updatedAt < b.updatedAt ? 1 : a.updatedAt > b.updatedAt ? -1 : 0));
-  return { sessions, memories };
+
+  // session-deliverables：只对将上报的最新 N 个会话解析 tool_use 产物（成本闸）。
+  // projectPath(会话 cwd)用于 pathLabel 相对化；单会话坏文件不影响其余（逐项 try）。
+  const artifacts: ArtifactIndexReportItem[] = [];
+  for (const sess of sessions.slice(0, ARTIFACT_SCAN_SESSIONS_MAX)) {
+    try {
+      const jsonl = sess.sourceKey.replace(/^claude-session:/, "");
+      artifacts.push(...indexSessionArtifacts(jsonl, sess.sourceKey, sess.projectPath));
+    } catch {
+      /* 单会话扫描失败诚实跳过——索引不因个别文件损坏而整体失败 */
+    }
+  }
+  return { sessions, memories, artifacts };
 }

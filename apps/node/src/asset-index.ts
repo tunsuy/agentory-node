@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import type { MemoryIndexReportItem, RuntimeKind, SessionIndexReportItem } from "@agentoryhq/shared";
+import type { ArtifactIndexReportItem, MemoryIndexReportItem, RuntimeKind, SessionIndexReportItem } from "@agentoryhq/shared";
 import { builtinAdapters } from "./registry.js";
 import { agentInstanceIdFor } from "./instance-id.js";
 
@@ -32,15 +32,17 @@ export const SESSIONS_PER_AGENT_MAX = 10;
 export function discoverAssetIndex(opts: AssetIndexDiscoverOpts = {}): {
   sessions: SessionIndexReportItem[];
   memories: MemoryIndexReportItem[];
+  artifacts: ArtifactIndexReportItem[];
 } {
   const fixture = opts.fixturePath ?? process.env.AGENTORY_ASSET_INDEX_FIXTURE;
   if (fixture) {
     const raw = readJsonFile(fixture);
     if (raw && typeof raw === "object") {
-      const o = raw as { sessions?: SessionIndexReportItem[]; memories?: MemoryIndexReportItem[] };
+      const o = raw as { sessions?: SessionIndexReportItem[]; memories?: MemoryIndexReportItem[]; artifacts?: ArtifactIndexReportItem[] };
       return {
         sessions: Array.isArray(o.sessions) ? o.sessions : [],
         memories: Array.isArray(o.memories) ? o.memories : [],
+        artifacts: Array.isArray(o.artifacts) ? o.artifacts : [],
       };
     }
   }
@@ -49,6 +51,7 @@ export function discoverAssetIndex(opts: AssetIndexDiscoverOpts = {}): {
   const homeDir = opts.homeDir ?? os.homedir();
   const sessions: SessionIndexReportItem[] = [];
   const memories: MemoryIndexReportItem[] = [];
+  const artifacts: ArtifactIndexReportItem[] = [];
   const seen = new Set<string>();
 
   const pushSession = (s: SessionIndexReportItem) => {
@@ -77,11 +80,20 @@ export function discoverAssetIndex(opts: AssetIndexDiscoverOpts = {}): {
     const part = adapter.indexSessions(ctx);
     for (const s of part.sessions) pushSession({ ...s, runtime: s.runtime ?? runtimeKind, agentInstanceId: s.agentInstanceId ?? instanceId });
     memories.push(...part.memories);
+    // session-deliverables：artifacts 为 additive，老 adapter 不返回 → 空
+    if (Array.isArray(part.artifacts)) {
+      for (const a of part.artifacts) artifacts.push({ ...a, runtime: a.runtime ?? runtimeKind });
+    }
   }
 
   sessions.sort((a, b) => (a.updatedAt < b.updatedAt ? 1 : a.updatedAt > b.updatedAt ? -1 : 0));
 
-  return { sessions: capSessionsPerRuntime(sessions), memories };
+  // 只保留将上报会话(capSessionsPerRuntime 之后)名下的交付物——被裁掉的旧会话
+  // 即便扫到了产物也无处挂载(详情页按会话取),提前剔除避免无主条目。
+  const kept = capSessionsPerRuntime(sessions);
+  const keptKeys = new Set(kept.map((s) => s.sourceKey));
+  const keptArtifacts = artifacts.filter((a) => keptKeys.has(a.sessionSourceKey));
+  return { sessions: kept, memories, artifacts: keptArtifacts };
 }
 
 /** 按 Agent 实例（agentInstanceId，缺失回退 runtime）分组，仅保留每组最新的 N 条会话索引。 */
