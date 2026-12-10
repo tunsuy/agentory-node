@@ -5,6 +5,7 @@ import path from "node:path";
 import { test } from "node:test";
 import {
   assetIndexSha,
+  indexUnchanged,
   jitterMs,
   parseIntervalSec,
   resolveIntervals,
@@ -68,6 +69,20 @@ test("assetIndexSha changes when index changes", () => {
   const b = assetIndexSha({ sessions: [{ id: 2 }], memories: [] });
   assert.notEqual(a, b);
   assert.equal(a, assetIndexSha({ sessions: [{ id: 1 }], memories: [] }));
+});
+
+test("indexUnchanged: nodeId 变化即使 sha 相同也判为「已变」→ 强制重报（2026-12-10 自愈重注册索引丢失判例）", () => {
+  const sha = "abc123";
+  // 同 sha + 同 nodeId → 未变，跳过
+  assert.equal(indexUnchanged({ lastIndexSha: sha, lastIndexNodeId: "node_a" }, sha, "node_a"), true);
+  // 同 sha 但 nodeId 变了（自愈重注册）→ 视为已变，必须重报
+  assert.equal(indexUnchanged({ lastIndexSha: sha, lastIndexNodeId: "node_a" }, sha, "node_b"), false);
+  // 旧 state 无 lastIndexNodeId（升级前存的）→ 视为已变，重报一次补齐
+  assert.equal(indexUnchanged({ lastIndexSha: sha }, sha, "node_a"), false);
+  // nodeId 未知（未注册）→ 不跳过，走上报拿真实错误
+  assert.equal(indexUnchanged({ lastIndexSha: sha, lastIndexNodeId: "node_a" }, sha, undefined), false);
+  // sha 变了 → 已变
+  assert.equal(indexUnchanged({ lastIndexSha: sha, lastIndexNodeId: "node_a" }, "other", "node_a"), false);
 });
 
 test("AC-4 (part): daemon --once exits non-zero when control plane unreachable, base URL in stderr/log", async () => {

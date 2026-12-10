@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.21] - 2026-12-10
+
+### Fixed
+
+- **asset-index dedupe now bound to nodeId** (production incident 2026-12-10): after a memory-profile control-plane restart wipes its data, the node self-heals its registration (new nodeId) but the local index content sha is unchanged — the old dedupe logged `unchanged, skip` forever, so sessions/memories/deliverables never re-appeared in the console ("registration self-healed, index did not"). The sha cache is now invalidated whenever the registered nodeId changes, forcing one full re-report. Regression test in `daemon.test.ts` (`indexUnchanged`).
+
 ## [0.1.20] - 2026-12-10
 
 ### Added
