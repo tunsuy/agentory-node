@@ -1,5 +1,7 @@
 import type {
   AlignPatch,
+  ArtifactFetchResult,
+  ArtifactIndexReportItem,
   DiscoveredAgent,
   MemoryIndexReportItem,
   SessionIndexReportItem,
@@ -16,6 +18,8 @@ export type AdapterCapability =
   | "installSkills"
   | "indexSessions"
   | "readTranscript"
+  /** session-deliverables：读取会话 tool_use 产物文件（围栏 + 脱敏 + 红线在 adapter 内）。 */
+  | "readArtifacts"
   | "handoffExport"
   | "invoke"
   /** 方案 A：接真实 IDE 会话（renderer 补丁 + 本地桥），后台提交并回传正文。 */
@@ -56,6 +60,11 @@ export type ApplyAlignResult = {
 export type AssetIndexResult = {
   sessions: SessionIndexReportItem[];
   memories: MemoryIndexReportItem[];
+  /**
+   * session-deliverables：会话工具写出的文件元数据（正文不出机）。additive——
+   * 老 adapter 不返回,消费方按缺省空处理。
+   */
+  artifacts?: ArtifactIndexReportItem[];
 };
 
 /**
@@ -150,6 +159,13 @@ export type RuntimeAdapter = {
   indexSessions?(ctx: AdapterContext): AssetIndexResult;
   transcriptFileForSourceKey?(sourceKey: string, homeDir?: string): string | undefined;
   captureTranscriptSnapshot?(file: string, now?: Date): TranscriptSnapshot | undefined;
+  /**
+   * session-deliverables：按 sourceKey 对（artifact + 所属 session）捕获交付物正文。
+   * 围栏双闸之节点侧：absPath 必须在 session jsonl 的 tool_use 记录内,否则 refused。
+   * 返回 undefined = 本 adapter 不认领该 sourceKey 前缀(路由继续)。
+   * 实现 MUST NOT throw——失败收敛为 missing/refused 结果(诚实原因)。
+   */
+  captureArtifact?(artifactSourceKey: string, sessionSourceKey: string, homeDir?: string): ArtifactFetchResult | undefined;
   /**
    * Execute one headless task (agent-messaging). Async on purpose: executions
    * may run up to `timeoutMs` (~minutes) and MUST NOT block the daemon event

@@ -1,4 +1,4 @@
-export const PKG_VERSION = "0.1.19";
+export const PKG_VERSION = "0.1.20";
 
 export const DEFAULT_API_PORT = 8787;
 export const DEFAULT_CONSOLE_PORT = 5173;
@@ -527,6 +527,80 @@ export type MemoryIndexReportItem = {
   /** 文件内容 sha256 前 16 hex（跨节点/跨 runtime 精确归组键——开放问题 2 裁决：hash 优先，缺失回退归一化 title） */
   contentHash?: string;
 };
+
+// ─── session-deliverables（会话交付物 · S 级 · 模型 B 判例照 transcript）─────────
+
+/**
+ * 交付物类型分类（决定下载红线,节点侧判定）:
+ * - text:开发文本族,出机前 maskSecrets 脱敏,预览 64KB/下载 1MB
+ * - doc/image:文档图片族,原样字节传输（二进制无法文本打码——诚实披露,
+ *   风险与用户本机打开等同）,下载 10MB
+ * - refused:可执行/symlink/超限/白名单外扩展名——只展示元数据 + 拒绝原因
+ */
+export type ArtifactKind = "text" | "doc" | "image" | "refused";
+
+/** 交付物红线常量（节点侧执行 + 控制面 report 校验双闸,同源防漂移）。 */
+export const ARTIFACT_TEXT_DOWNLOAD_MAX_BYTES = 1 * 1024 * 1024; // 文本下载 1MB
+export const ARTIFACT_TEXT_PREVIEW_MAX_CHARS = 64 * 1024; // 文本预览 64KB(前端渲染截断)
+export const ARTIFACT_BINARY_MAX_BYTES = 10 * 1024 * 1024; // 文档/图片 10MB
+export const ARTIFACT_REPORT_MAX_BYTES = 14 * 1024 * 1024; // report body 上限(10MB base64≈13.3MB+封装)
+export const ARTIFACT_STAGING_POOL_MAX_BYTES = 32 * 1024 * 1024; // 控制面暂存池总量(取走即删+TTL+超限逐出)
+export const ARTIFACT_STAGING_TTL_MS = 10 * 60 * 1000; // 暂存/请求 TTL(节点离线诚实态阈值)
+export const ARTIFACTS_PER_SESSION_MAX = 20; // 每会话索引条数上限(按 mtime 取最新)
+export const ARTIFACT_SCAN_MAX_BYTES = 32 * 1024 * 1024; // 单 jsonl 扫描上限(超限诚实跳过)
+
+/**
+ * 交付物索引条目（只含元数据,正文永不出机——memory 摘要同纪律）。
+ * 发现信号 = 会话 jsonl tool_use(name ∈ Write/Edit).input.file_path,按路径去重。
+ * sourceKey 即绝对路径载体（`claude-artifact:<abs path>`,同 claude-session: 判例）;
+ * 请求/拉取全链只传 sourceKey,wire 上永不出现请求方自由拼的路径（AC-6 围栏根基）。
+ */
+export type ArtifactIndexReportItem = {
+  sourceKey: string;
+  /** 所属会话 sourceKey（`claude-session:<jsonl>`）——控制面对账白名单锚点 */
+  sessionSourceKey: string;
+  /** 展示名:相对会话 cwd 收敛,收不了则 basename（≤200 字符） */
+  pathLabel: string;
+  /** 索引时点状态:false = 已被删/移动（诚实展示「已不存在」,不可请求） */
+  exists: boolean;
+  sizeBytes?: number;
+  mtime?: string;
+  /** 文件内容 sha256 前 16 hex（memory contentHash 同构;hash 出机 ≠ 内容出机） */
+  contentHash?: string;
+  kind: ArtifactKind;
+  /** kind=refused 或 exists=false 时的可读原因（诚实披露,无正文） */
+  reason?: string;
+  /** runtime the item was discovered by; absent = legacy node payload */
+  runtime?: RuntimeKind;
+};
+
+/** 存储行（artifact_index_entries 表 / memory Map 同构）:按 (node, sourceKey) 唯一。 */
+export type ArtifactIndexEntry = ArtifactIndexReportItem & {
+  id: string;
+  workspaceId: string;
+  nodeId: string;
+  discoveredAt: string;
+};
+
+/**
+ * 节点拉取到的交付物内容（fetched 态）。文本 = utf8 已脱敏;文档/图片 = base64 原样。
+ * missing/refused 态无 content,reason 必填（失败必须真实,反模式红线）。
+ */
+export type ArtifactFetchResult = {
+  sourceKey: string;
+  status: "fetched" | "missing" | "refused";
+  reason?: string;
+  encoding?: "utf8" | "base64";
+  content?: string;
+  /** 文本预览是否被截到 ARTIFACT_TEXT_PREVIEW_MAX_CHARS（前端「下载取全文」提示用） */
+  previewTruncated?: boolean;
+  sizeBytes?: number;
+  contentHash?: string;
+  fetchedAt?: string;
+};
+
+/** 控制面暂存形状（进程内存池,取走即删;重启清零 = 重新发起,诚实态）。 */
+export type ArtifactStaged = ArtifactFetchResult & { stagedAt: number };
 
 export type SessionIndexEntry = SessionIndexReportItem & {
   id: string;

@@ -14,7 +14,7 @@ import { discoverAssetIndex } from "./asset-index.js";
 import { discoverAgentsWithHealth } from "./discover.js";
 import { adapterForRuntime } from "./registry.js";
 import type { InvokeResult, SkillFileManifestEntry } from "@agentoryhq/runtime-contract";
-import { captureTranscriptForSourceKey } from "./transcript.js";
+import { captureArtifactForKeys, captureTranscriptForSourceKey } from "./transcript.js";
 import { executeGithubTask, type GithubTaskPayload } from "./github-task.js";
 import { performSelfUpgrade } from "./self-upgrade.js";
 import type { TranscriptSnapshot } from "@agentoryhq/shared";
@@ -214,9 +214,46 @@ export async function fulfillPendingTranscripts(): Promise<number> {
     return 1;
   }
   const pending = (body.requests as Array<{ sourceKey: string }>) ?? [];
+  // session-deliverables：同轮捎带交付物拉取（不新增 daemon 通道）。无 adapter
+  // 认领的 sourceKey 合成诚实 missing 回报（不静默丢，控制面转终态供前端展示）。
+  const pendingArtifacts =
+    (body.artifacts as Array<{ id: string; sourceKey: string; sessionSourceKey: string }>) ?? [];
+  let artifactStaged = 0;
+  let artifactFailed = 0;
+  let artifactReportFailed = false;
+  for (const a of pendingArtifacts) {
+    const captured = captureArtifactForKeys(a.sourceKey, a.sessionSourceKey) ?? {
+      sourceKey: a.sourceKey,
+      status: "missing" as const,
+      reason: "无 adapter 认领该交付物 sourceKey",
+      fetchedAt: new Date().toISOString(),
+    };
+    // 逐条回报（不批量）：单条 base64 ≤ 10MB×4/3 ≈ 13.3MB，恒在控制面
+    // ARTIFACT_REPORT_MAX_BYTES(14MB) body 闸内；批量会在多个大文件并发
+    // pending 时超闸 413 → 请求行卡 pending 无限重试。逐条天然免此死锁。
+    const art = await api("POST", `/v1/nodes/${st.nodeId}/artifacts/report`, {
+      token: st.nodeToken,
+      body: { artifacts: [captured] },
+    });
+    if (art.status === 200) {
+      const o = art.body as { staged?: number; missing?: number; refused?: number };
+      artifactStaged += o.staged ?? 0;
+      artifactFailed += (o.missing ?? 0) + (o.refused ?? 0);
+    } else {
+      // 回报失败:该请求行仍 pending,下周期重试(captureArtifact 幂等)——通道级失败
+      console.error("artifacts report", art.status, JSON.stringify(art.body));
+      artifactReportFailed = true;
+    }
+  }
   if (!pending.length) {
-    console.log(JSON.stringify({ fulfilled: 0, requests: [] }, null, 2));
-    return 0;
+    console.log(
+      JSON.stringify(
+        { fulfilled: 0, requests: [], artifacts: pendingArtifacts.length, artifactStaged, artifactFailed },
+        null,
+        2,
+      ),
+    );
+    return artifactReportFailed ? 1 : 0;
   }
   const snapshots: TranscriptSnapshot[] = [];
   const misses: string[] = [];
@@ -239,19 +276,22 @@ export async function fulfillPendingTranscripts(): Promise<number> {
     console.error(reportStatus, JSON.stringify(reportBody));
     return 1;
   }
-  // 审计侧只回 count——快照正文不落节点日志（AC-9）。
+  // 审计侧只回 count——快照正文与交付物内容永不落节点日志（AC-9 同纪律）。
   console.log(
     JSON.stringify(
       {
         fulfilled: snapshots.length,
         missing: misses.length,
         reported: (reportBody as { snapshots: number }).snapshots,
+        artifacts: pendingArtifacts.length,
+        artifactStaged,
+        artifactFailed,
       },
       null,
       2,
     ),
   );
-  return 0;
+  return artifactReportFailed ? 1 : 0;
 }
 
 /**
