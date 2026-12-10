@@ -1,4 +1,4 @@
-export const PKG_VERSION = "0.1.21";
+export const PKG_VERSION = "0.1.22";
 
 export const DEFAULT_API_PORT = 8787;
 export const DEFAULT_CONSOLE_PORT = 5173;
@@ -152,7 +152,7 @@ export type PendingNodeUpgrade = {
 /**
  * 升级结果回报。
  * - `installed`：装好 + 自验版本相符 + 已回报，随后进程优雅退出交 supervisor 拉起
- * - `installed-restart-required`：装好但探测不到 supervisor（无 systemd），**不自动退出**，
+ * - `installed-restart-required`：装好但探测不到 supervisor（无 systemd/launchd 守护），**不自动退出**，
  *   需人工重启才生效（决策 5：宁少一步自动化，不让无守护的节点直接失联）
  * - `failed`：任一环节失败（error 必填真实原因；权限不足须附可复制的人工命令）
  */

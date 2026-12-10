@@ -3,7 +3,11 @@ import { test } from "node:test";
 import {
   DEFAULT_INSTALL_CMD,
   buildInstallArgv,
+  defaultHasSupervisor,
+  launchdJobLabel,
+  launchdPrintSupervises,
   manualCommand,
+  manualRestartCommand,
   performSelfUpgrade,
   type RunFn,
   type RunResult,
@@ -179,4 +183,56 @@ test("runner 抛异常（如 ENOENT）→ failed 瞬态，不冒泡", async () =
   assert.equal(out.report.status, "failed");
   assert.equal(out.report.noRetry, false);
   assert.match(out.report.error ?? "", /ENOENT/);
+});
+
+// ---- launchd supervisor 探测（2026-12-10 补：Mac 节点全自动升级）----
+
+test("launchdJobLabel：终端/GUI/ssh 上下文全部排除，真 job label 通过", () => {
+  assert.equal(launchdJobLabel({}), null);
+  assert.equal(launchdJobLabel({ XPC_SERVICE_NAME: "0" }), null, "终端 shell 上下文");
+  assert.equal(launchdJobLabel({ XPC_SERVICE_NAME: "-" }), null, "ssh 会话上下文");
+  assert.equal(launchdJobLabel({ XPC_SERVICE_NAME: "application.com.apple.Terminal.123.456" }), null, "GUI 应用上下文");
+  assert.equal(launchdJobLabel({ XPC_SERVICE_NAME: "  " }), null);
+  assert.equal(launchdJobLabel({ XPC_SERVICE_NAME: "com.agentory.node-daemon" }), "com.agentory.node-daemon");
+});
+
+test("launchdPrintSupervises：pid 命中 + keepalive 才算守护；缺任一即 false（宁严勿松）", () => {
+  const realPrint = [
+    "com.agentory.node-daemon = {",
+    "\tactive count = 1",
+    "\tstate = running",
+    "\truns = 3",
+    "\tpid = 44916",
+    "\tproperties = keepalive | runatload | inferred program | managed LWCR",
+    "}",
+  ].join("\n");
+  assert.equal(launchdPrintSupervises(realPrint, 44916), true);
+  assert.equal(launchdPrintSupervises(realPrint, 99999), false, "pid 不是本进程（ssh 继承 env 的假阳性防线）");
+  const noKeepAlive = "\tpid = 44916\n\tproperties = runatload | inferred program";
+  assert.equal(launchdPrintSupervises(noKeepAlive, 44916), false, "无 KeepAlive：exit 后 launchd 不拉回");
+  assert.equal(launchdPrintSupervises("", 44916), false);
+});
+
+test("defaultHasSupervisor：systemd 判据不变；darwin 走 launchd；非 darwin 不查 launchd", () => {
+  assert.equal(defaultHasSupervisor({ INVOCATION_ID: "abc" }, "linux"), true);
+  assert.equal(defaultHasSupervisor({ INVOCATION_ID: "abc" }, "darwin"), true);
+  // darwin 但无 XPC_SERVICE_NAME → false（本机若无 /run/systemd/system 则为纯 launchd 判定）
+  assert.equal(defaultHasSupervisor({}, "darwin"), false);
+  // darwin + 终端上下文 "0" → false
+  assert.equal(defaultHasSupervisor({ XPC_SERVICE_NAME: "0" }, "darwin"), false);
+  // darwin + 不存在的 job label → launchctl print 失败 → false（诚实方向）
+  assert.equal(defaultHasSupervisor({ XPC_SERVICE_NAME: "com.agentory.definitely-not-registered" }, "darwin"), false);
+});
+
+test("manualRestartCommand：darwin 给 launchctl kickstart（带真 label），linux 给 systemctl", () => {
+  assert.equal(
+    manualRestartCommand({ XPC_SERVICE_NAME: "com.agentory.node-daemon" }, "darwin"),
+    "launchctl kickstart -k gui/$(id -u)/com.agentory.node-daemon",
+  );
+  assert.equal(
+    manualRestartCommand({}, "darwin"),
+    "launchctl kickstart -k gui/$(id -u)/com.agentory.node-daemon",
+    "label 取不到时回落缺省 label",
+  );
+  assert.equal(manualRestartCommand({}, "linux"), "sudo systemctl restart agentory-node");
 });

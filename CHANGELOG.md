@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.22] - 2026-12-10
+
+### Fixed
+
+- **Self-upgrade now recognizes launchd as a supervisor** (macOS): previously only systemd was probed (`INVOCATION_ID` / `/run/systemd/system`), so Mac nodes under a launchd LaunchAgent with `KeepAlive` always got `installed-restart-required` and needed a manual restart, even though launchd would happily relaunch the process. Detection now checks `XPC_SERVICE_NAME` (real job label; terminal `0` / ssh `-` / GUI `application.*` contexts excluded), then `launchctl print` to confirm the running pid belongs to that job **and** the job has `keepalive` — all three must hold, so any misdetection degrades to one extra manual step, never to taking an unsupervised node offline.
+
 ## [0.1.21] - 2026-12-10
 
 ### Fixed

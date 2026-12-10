@@ -1,4 +1,4 @@
-import { execFile } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { PKG_VERSION, parseNodeVersion } from "@agentoryhq/shared";
@@ -14,8 +14,10 @@ import type { NodeUpgradeReport } from "@agentoryhq/shared";
  *   可复制的人工命令。
  * - **先自验后退出**：装完跑 `agentory-node version` 比对目标版本，不符则不重启，
  *   保住当前可用版本。
- * - **无 supervisor 不自动退出**：探测不到 systemd 就回报 installed-restart-required，
- *   进程继续跑（新版已在盘上，人工重启即生效）——避免把裸起的节点搞下线。
+ * - **无 supervisor 不自动退出**：探测不到 supervisor（systemd/launchd）就回报
+ *   installed-restart-required，进程继续跑（新版已在盘上，人工重启即生效）——
+ *   避免把裸起的节点搞下线。launchd 探测 2026-12-10 补（ADR-015 决策 5 修订）：
+ *   此前只认 systemd，Mac 节点（launchd KeepAlive 拉得回来）恒落「需手工重启」。
  * - 执行走 `execFile`（零 shell），带 timeout + maxBuffer 帽，照 github-task.ts
  *   的「零 shell 注入面」形状；runner 可注入以便测试。
  */
@@ -110,16 +112,82 @@ export function defaultProbeWritable(): boolean {
 }
 
 /**
- * 缺省 supervisor 探测：systemd 会给自己拉起的服务注入 INVOCATION_ID；
- * /run/systemd/system 存在 = 本机由 systemd 管。两者皆无 → 认为没人会拉回来。
+ * 缺省 supervisor 探测：
+ * - systemd：给自己拉起的服务注入 INVOCATION_ID；/run/systemd/system 存在 = 本机由 systemd 管。
+ * - launchd（macOS，2026-12-10 补）：XPC_SERVICE_NAME = launchd 给受管 job 注入的 label
+ *   （终端/GUI 上下文为 "0"/"-"/application.*，排除），再 `launchctl print` 核对
+ *   **pid = 本进程**（排除 ssh/终端继承 env 的假阳性）且 job 带 **keepalive**
+ *   （exit 0 后 launchd 才会拉回来；条件形 KeepAlive={SuccessfulExit:false} 对
+ *   exit 0 不重启，不算守护——宁严勿松，错判方向恒为「多一步人工重启」）。
+ * 两者皆无 → 认为没人会拉回来。
  */
-export function defaultHasSupervisor(env: NodeJS.ProcessEnv = process.env): boolean {
+export function defaultHasSupervisor(
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
   if (env.INVOCATION_ID) return true;
+  if (platform === "darwin") return launchdSupervised(env);
   try {
     return fs.existsSync("/run/systemd/system");
   } catch {
     return false;
   }
+}
+
+/**
+ * 从 env 提取 launchd job label；非 launchd 服务上下文（终端 shell = "0"、
+ * GUI 应用 = application.* 前缀、ssh 会话可能为 "-"）→ null。纯函数，可测。
+ */
+export function launchdJobLabel(env: NodeJS.ProcessEnv): string | null {
+  const label = (env.XPC_SERVICE_NAME ?? "").trim();
+  if (!label || label === "0" || label === "-" || label.startsWith("application.")) return null;
+  return label;
+}
+
+/**
+ * 解析 `launchctl print <domain>/<label>` 输出：本 pid 就是该 job 且 job 带
+ * keepalive 才算「退出后会被拉回来」。纯函数，可测。
+ */
+export function launchdPrintSupervises(printOutput: string, pid: number): boolean {
+  const isThisProcess = new RegExp(`^\\s*pid\\s*=\\s*${pid}\\s*$`, "m").test(printOutput);
+  const keepsAlive = /^\s*properties\s*=.*\bkeepalive\b/im.test(printOutput);
+  return isThisProcess && keepsAlive;
+}
+
+/** launchd 受管判定：label 从 env 来，print 走 execFileSync（零 shell，有界超时）。 */
+function launchdSupervised(env: NodeJS.ProcessEnv): boolean {
+  const label = launchdJobLabel(env);
+  if (!label) return false;
+  const uid = typeof process.getuid === "function" ? process.getuid() : -1;
+  // 用户 LaunchAgent 在 gui/<uid>；root LaunchDaemon 在 system（print 失败自然落到下一个）
+  const targets = [`gui/${uid}/${label}`, `system/${label}`];
+  for (const target of targets) {
+    try {
+      const out = execFileSync("launchctl", ["print", target], {
+        timeout: 10_000,
+        maxBuffer: MAX_BUFFER,
+        encoding: "utf8",
+        windowsHide: true,
+        stdio: ["ignore", "pipe", "ignore"],
+      });
+      if (launchdPrintSupervises(out, process.pid)) return true;
+    } catch {
+      /* job 不在此 domain / launchctl 不可用 → 试下一个，都失败 = 无 supervisor（诚实方向） */
+    }
+  }
+  return false;
+}
+
+/** 平台对应的人工重启命令（失败提示用；label 取不到时给通用形态）。 */
+export function manualRestartCommand(
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+): string {
+  if (platform === "darwin") {
+    const label = launchdJobLabel(env) ?? "com.agentory.node-daemon";
+    return `launchctl kickstart -k gui/$(id -u)/${label}`;
+  }
+  return "sudo systemctl restart agentory-node";
 }
 
 /** 人工兜底命令（失败原因里给出，可直接复制；权限不足时提示 sudo 形态）。 */
@@ -179,7 +247,7 @@ export async function performSelfUpgrade(
       const manual = manualCommand(version, env);
       return fail(
         version,
-        `权限不足：npm 全局目录不可写，且节点侧不提权。请在本机手工执行：sudo ${manual} && sudo systemctl restart agentory-node`,
+        `权限不足：npm 全局目录不可写，且节点侧不提权。请在本机手工执行：sudo ${manual} && ${manualRestartCommand(env)}`,
         true,
       );
     }
@@ -229,7 +297,7 @@ export async function performSelfUpgrade(
       report: {
         version,
         status: "installed-restart-required",
-        error: `已装 ${version} 并通过自验，但未探测到 supervisor（systemd），进程未自动重启；请手工重启 daemon 生效`,
+        error: `已装 ${version} 并通过自验，但未探测到 supervisor（systemd/launchd），进程未自动重启；请手工重启 daemon 生效`,
         at: at(),
       },
       shouldExit: false,
