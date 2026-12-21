@@ -125,6 +125,12 @@ export type InvokeRequest = {
    * 缺省 = 新开会话（`--session-id` 自生成）。
    */
   resumeSessionId?: string;
+  /**
+   * connection-credentials（ADR-016 决策 5/6）：附加子进程环境变量（如 SSHPASS_n
+   * 密码槽）。additive——老 adapter 忽略零破坏。值只进进程 env，永不进 prompt/
+   * 输出/日志；adapter 合并到子进程环境（不覆盖既有 PATH 等）。
+   */
+  env?: Record<string, string>;
 };
 
 export type InvokeResult = {

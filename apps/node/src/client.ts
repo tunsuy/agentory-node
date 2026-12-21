@@ -3,6 +3,9 @@ import os from "node:os";
 import path from "node:path";
 import type {
   AlignPlan,
+  CredentialClaimResult,
+  CredentialPayload,
+  CredentialRef,
   CursorBridgeReport,
   PendingNodeUpgrade,
   PendingSkillInstall,
@@ -17,6 +20,13 @@ import type { InvokeResult, SkillFileManifestEntry } from "@agentoryhq/runtime-c
 import { captureArtifactForKeys, captureTranscriptForSourceKey } from "./transcript.js";
 import { executeGithubTask, type GithubTaskPayload } from "./github-task.js";
 import { performSelfUpgrade } from "./self-upgrade.js";
+import {
+  cleanupSession,
+  materializeSession,
+  sweepStaleCredentialDirs,
+  type CredentialDenial,
+  type CredentialSession,
+} from "./credentials.js";
 import type { TranscriptSnapshot } from "@agentoryhq/shared";
 
 export type NodeState = {
@@ -322,50 +332,125 @@ export async function fulfillPendingMessages(): Promise<number> {
       timeoutMs: number;
       maxOutputBytes: number;
       resumeSessionId?: string;
+      credentials?: CredentialRef[];
     }>) ?? [];
   if (!pending.length) {
     console.log(JSON.stringify({ executed: 0, reported: 0, outcomes: {} }, null, 2));
     return 0;
   }
+  // connection-credentials：物化残留 TTL 清扫兜底（daemon 崩溃/重启残留，ADR-016 决策 5）。
+  try {
+    sweepStaleCredentialDirs();
+  } catch {
+    /* 清扫失败不阻塞执行 */
+  }
   const cwd = process.cwd();
   const outcomes: Record<string, number> = {};
   let reported = 0;
   let reportFailed = 0;
+  let credGranted = 0;
+  let credDenied = 0;
   for (const msg of pending) {
-    let result: InvokeResult;
+    let result: InvokeResult | undefined;
     const adapter = adapterForRuntime(msg.runtime);
-    if (!adapter?.invoke) {
-      // 控制面已按诚实集拦 409；走到这里 = 节点侧无该 runtime adapter（版本偏差），
-      // 诚实回流 failed 而不是静默丢弃。
-      result = {
-        outcome: "failed",
-        output: "",
-        truncated: false,
-        exitCode: null,
-        durationMs: 0,
-        errorText: `no invoke adapter for runtime ${msg.runtime}`,
-      };
-    } else {
+    // connection-credentials（ADR-016 决策 4/6）：pending 捎带授权引用 → 心跳捎带
+    // 领取（既有端点/既有节点 token 鉴权）→ 会话级物化 → 连接参数注入执行上下文
+    //（凭据正文零进 prompt/transcript）→ 用完即删。
+    let session: CredentialSession | undefined;
+    let prompt = msg.body;
+    let invokeEnv: Record<string, string> | undefined;
+    const refs = msg.credentials ?? [];
+    if (refs.length) {
+      const denials: CredentialDenial[] = [];
+      const claimRes = await api("POST", `/v1/nodes/${st.nodeId}/heartbeat`, {
+        token: st.nodeToken,
+        body: {
+          version: PKG_VERSION,
+          credentialClaims: refs.map((r) => ({
+            credentialId: r.id,
+            agentInstanceId: msg.agentInstanceId,
+          })),
+        },
+      });
+      const results: CredentialClaimResult[] =
+        claimRes.status === 200
+          ? ((claimRes.body.credentialResults as CredentialClaimResult[]) ?? [])
+          : [];
+      if (claimRes.status !== 200) {
+        for (const r of refs) {
+          denials.push({ label: r.name, reason: `领取通道失败（HTTP ${claimRes.status}）` });
+          credDenied += 1;
+        }
+      }
+      const granted: CredentialPayload[] = [];
+      for (const r of results) {
+        if (r.status === "granted" && r.payload) {
+          granted.push(r.payload);
+          credGranted += 1;
+        } else {
+          denials.push({ label: r.credentialId, reason: r.reason ?? "领取被拒" });
+          credDenied += 1;
+        }
+      }
       try {
-        result = await adapter.invoke(
-          { homeDir: os.homedir(), cwd },
-          {
-            prompt: msg.body,
-            timeoutMs: msg.timeoutMs,
-            maxOutputBytes: msg.maxOutputBytes,
-            cwd,
-            ...(msg.resumeSessionId ? { resumeSessionId: msg.resumeSessionId } : {}),
-          },
-        );
+        session = materializeSession(granted, { denials });
+        if (session.context) prompt = `${msg.body}\n\n${session.context}`;
+        if (Object.keys(session.env).length) invokeEnv = session.env;
       } catch (err) {
+        // 物化失败（磁盘/权限等）：诚实 failed 回流，不执行任务（materializeSession 已自清理）。
         result = {
           outcome: "failed",
           output: "",
           truncated: false,
           exitCode: null,
           durationMs: 0,
-          errorText: err instanceof Error ? err.message : String(err),
+          errorText: `凭据物化失败: ${err instanceof Error ? err.message : String(err)}`,
         };
+      }
+    }
+    if (!result) {
+      if (!adapter?.invoke) {
+        // 控制面已按诚实集拦 409；走到这里 = 节点侧无该 runtime adapter（版本偏差），
+        // 诚实回流 failed 而不是静默丢弃。
+        result = {
+          outcome: "failed",
+          output: "",
+          truncated: false,
+          exitCode: null,
+          durationMs: 0,
+          errorText: `no invoke adapter for runtime ${msg.runtime}`,
+        };
+      } else {
+        try {
+          result = await adapter.invoke(
+            { homeDir: os.homedir(), cwd },
+            {
+              prompt,
+              timeoutMs: msg.timeoutMs,
+              maxOutputBytes: msg.maxOutputBytes,
+              cwd,
+              ...(msg.resumeSessionId ? { resumeSessionId: msg.resumeSessionId } : {}),
+              ...(invokeEnv ? { env: invokeEnv } : {}),
+            },
+          );
+        } catch (err) {
+          result = {
+            outcome: "failed",
+            output: "",
+            truncated: false,
+            exitCode: null,
+            durationMs: 0,
+            errorText: err instanceof Error ? err.message : String(err),
+          };
+        }
+      }
+    }
+    // 用完即删（幂等；清理失败由 TTL 清扫兜底）。
+    if (session) {
+      try {
+        cleanupSession(session);
+      } catch {
+        /* TTL 兜底 */
       }
     }
     outcomes[result.outcome] = (outcomes[result.outcome] ?? 0) + 1;
@@ -387,7 +472,7 @@ export async function fulfillPendingMessages(): Promise<number> {
     else reportFailed += 1;
   }
   console.log(
-    JSON.stringify({ executed: pending.length, reported, reportFailed, outcomes }, null, 2),
+    JSON.stringify({ executed: pending.length, reported, reportFailed, outcomes, credGranted, credDenied }, null, 2),
   );
   return reportFailed ? 1 : 0;
 }

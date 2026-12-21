@@ -1,4 +1,4 @@
-export const PKG_VERSION = "0.1.22";
+export const PKG_VERSION = "0.1.24";
 
 export const DEFAULT_API_PORT = 8787;
 export const DEFAULT_CONSOLE_PORT = 5173;
@@ -412,6 +412,12 @@ export type NodeRecord = {
 export type NodeHeartbeatBody = {
   version?: string;
   cursorBridge?: CursorBridgeReport;
+  /**
+   * connection-credentials（ADR-016 决策 4）：领取请求随心跳捎带——既有端点、
+   * 既有节点 token 鉴权，零新端点零新鉴权面。响应以 credentialResults 捎带
+   * granted 载荷 / denied 原因（逐条，防批量超 body 闸）。
+   */
+  credentialClaims?: CredentialClaimRequest[];
 };
 
 /** 心跳 version 字段形状闸：仅接受 `x.y.z` 或 `x.y.z-prerelease`，其余视为缺席。 */
@@ -601,6 +607,105 @@ export type ArtifactFetchResult = {
 
 /** 控制面暂存形状（进程内存池,取走即删;重启清零 = 重新发起,诚实态）。 */
 export type ArtifactStaged = ArtifactFetchResult & { stagedAt: number };
+
+// ─── connection-credentials（连接凭据托管 · S 级 · ADR-016）─────────────────
+
+/** 一期 ssh；二期 platform-credentials 增 npm（ADR-016 决策 9）。模型继续留扩展位。 */
+export type CredentialKind = "ssh" | "npm";
+export type CredentialAuth = "key" | "password";
+
+/** npm 型缺省 registry（Q4 裁决：可填私有 registry）。 */
+export const NPM_REGISTRY_DEFAULT = "https://registry.npmjs.org";
+
+/** 档案元数据视图（API/页面零明文——密文与正文永不出存储层，ADR-016 决策 2）。
+ *  ssh 型恒带 port/username/auth；npm 型带 registry（host = registry 主机名，供搜索/展示）。 */
+export type ConnectionCredentialView = {
+  id: string;
+  workspaceId: string;
+  kind: CredentialKind;
+  name: string;
+  host: string;
+  port?: number;
+  username?: string;
+  auth?: CredentialAuth;
+  /** npm 型 registry（缺省 npmjs；ADR-016 决策 9）。 */
+  registry?: string;
+  createdAt: string;
+  updatedAt: string;
+  createdBy: string;
+  grantCount: number;
+};
+
+/** 授权行（档案 × Agent 实例；快照坐标供展示，解析走 agentInstanceId 稳定标识）。 */
+export type CredentialGrantView = {
+  id: string;
+  credentialId: string;
+  agentInstanceId: string;
+  agentName: string;
+  nodeId: string;
+  grantedBy: string;
+  grantedAt: string;
+};
+
+/** pending 消息捎带的授权引用（仅元数据零明文；节点据此发起心跳领取）。 */
+export type CredentialRef = { id: string; name: string };
+
+/** 领取请求（心跳捎带，ADR-016 决策 4；每轮上限 CREDENTIAL_CLAIMS_PER_HEARTBEAT）。 */
+export type CredentialClaimRequest = { credentialId: string; agentInstanceId: string };
+
+/**
+ * 领取响应载荷（仅心跳响应这一条 wire 出现明文；控制面内存解密即弃零持久化，
+ * 节点会话级物化用完即删——ADR-016 决策 2/5）。
+ */
+export type CredentialPayload = {
+  name: string;
+  kind: CredentialKind;
+  host: string;
+  port?: number;
+  username?: string;
+  auth?: CredentialAuth;
+  privateKey?: string;
+  passphrase?: string;
+  password?: string;
+  /** npm 型（ADR-016 决策 9）：发布令牌 + registry（缺省 npmjs）。 */
+  token?: string;
+  registry?: string;
+};
+
+export type CredentialClaimResult = {
+  credentialId: string;
+  agentInstanceId: string;
+  status: "granted" | "denied";
+  /** denied 必填可读原因（诚实失败红线；无凭据正文）。 */
+  reason?: string;
+  payload?: CredentialPayload;
+};
+
+/** 每轮心跳领取上限（逐条回报防批量超 body 闸，artifact 判例同构）。 */
+export const CREDENTIAL_CLAIMS_PER_HEARTBEAT = 8;
+/** 节点物化残留 TTL 清扫兜底（会话结束即删为主，崩溃残留靠它）。 */
+export const CREDENTIAL_MATERIALIZE_TTL_MS = 30 * 60 * 1000;
+export const CREDENTIAL_NAME_MAX = 80;
+/** 私钥/密码正文上限（存储层拒绝超限，防滥用）。 */
+export const CREDENTIAL_SECRET_MAX_BYTES = 64 * 1024;
+
+/**
+ * 心跳领取请求形状闸：非数组 → []；脏条目（缺 id/agentInstanceId、非字符串、
+ * 空串）滤除；超上限截断（与 parseNodeVersion「脏值当缺席」同纪律）。
+ */
+export function parseCredentialClaims(raw: unknown): CredentialClaimRequest[] {
+  if (!Array.isArray(raw)) return [];
+  const out: CredentialClaimRequest[] = [];
+  for (const item of raw) {
+    if (typeof item !== "object" || item === null) continue;
+    const o = item as Record<string, unknown>;
+    if (typeof o.credentialId !== "string" || !o.credentialId.trim()) continue;
+    if (typeof o.agentInstanceId !== "string" || !o.agentInstanceId.trim()) continue;
+    out.push({ credentialId: o.credentialId.trim(), agentInstanceId: o.agentInstanceId.trim() });
+    if (out.length >= CREDENTIAL_CLAIMS_PER_HEARTBEAT) break;
+  }
+  return out;
+}
 
 export type SessionIndexEntry = SessionIndexReportItem & {
   id: string;
