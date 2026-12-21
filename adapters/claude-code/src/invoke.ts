@@ -194,5 +194,8 @@ export async function invokeClaudeCode(
     timeoutMs: req.timeoutMs,
     maxOutputBytes: req.maxOutputBytes,
     sessionId,
+    // connection-credentials：附加 env（SSHPASS_n 密码槽）合并进子进程环境；
+    // 缺省不传 = 沿用 process.env（老路径零变化）。值不落日志不进 prompt。
+    ...(req.env && Object.keys(req.env).length > 0 ? { env: { ...process.env, ...req.env } } : {}),
   });
 }

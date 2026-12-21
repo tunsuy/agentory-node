@@ -211,3 +211,65 @@ test("invokeClaudeCode: resumeSessionId → --resume 接续 + 回填同一 sessi
     else process.env.CLAUDE_CODE_BIN = prev;
   }
 });
+
+test("invokeClaudeCode: req.env 附加注入子进程（connection-credentials SSHPASS_n 槽）", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agy-claude-env-"));
+  const envFile = path.join(root, "env.txt");
+  const argsFile = path.join(root, "args.txt");
+  const fakeBin = path.join(root, "fake-claude.sh");
+  fs.writeFileSync(
+    fakeBin,
+    [
+      "#!/bin/sh",
+      `printf '%s' "$SSHPASS_1" > ${JSON.stringify(envFile)}`,
+      `printf '%s\\n' "$@" > ${JSON.stringify(argsFile)}`,
+      "echo ok",
+      "exit 0",
+    ].join("\n"),
+    { mode: 0o755 },
+  );
+  const prev = process.env.CLAUDE_CODE_BIN;
+  process.env.CLAUDE_CODE_BIN = fakeBin;
+  try {
+    const res = await invokeClaudeCode(
+      { homeDir: root, cwd: root },
+      {
+        prompt: "连下服务器",
+        timeoutMs: 10_000,
+        maxOutputBytes: 4096,
+        cwd: root,
+        env: { SSHPASS_1: "env-secret-value" },
+      },
+    );
+    assert.equal(res.outcome, "done");
+    assert.equal(fs.readFileSync(envFile, "utf8"), "env-secret-value", "附加 env 到达子进程");
+    const sentArgs = fs.readFileSync(argsFile, "utf8");
+    assert.ok(!sentArgs.includes("env-secret-value"), "env 值不进 prompt/args");
+    // 既有 env 合并保留（PATH 仍在 = 子进程能解析命令）。
+    assert.ok(process.env.PATH, "宿主 PATH 存在（合并前提）");
+  } finally {
+    if (prev === undefined) delete process.env.CLAUDE_CODE_BIN;
+    else process.env.CLAUDE_CODE_BIN = prev;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("invokeClaudeCode: 无 req.env 老路径零变化（不传 env = 沿用 process.env）", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agy-claude-noenv-"));
+  const fakeBin = path.join(root, "fake-claude.sh");
+  fs.writeFileSync(fakeBin, "#!/bin/sh\necho ok\nexit 0\n", { mode: 0o755 });
+  const prev = process.env.CLAUDE_CODE_BIN;
+  process.env.CLAUDE_CODE_BIN = fakeBin;
+  try {
+    const res = await invokeClaudeCode(
+      { homeDir: root, cwd: root },
+      { prompt: "p", timeoutMs: 10_000, maxOutputBytes: 4096, cwd: root },
+    );
+    assert.equal(res.outcome, "done");
+    assert.match(res.output, /ok/);
+  } finally {
+    if (prev === undefined) delete process.env.CLAUDE_CODE_BIN;
+    else process.env.CLAUDE_CODE_BIN = prev;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.24] - 2026-12-21
+
+### Added
+
+- **npm platform credentials** (`platform-credentials`, control-plane counterpart in the private repo · ADR-016 decision 9): credential kind `npm` joins `ssh`. The node materializes a **session-scoped temporary `.npmrc`** (0600) inside the credential session directory and points `NPM_CONFIG_USERCONFIG` at it for the invoke subprocess — the node's existing global/user `.npmrc` is never touched. Multiple npm credentials in one session merge into a single file: one `registry=` line (first entry wins) plus per-registry `//<host>/:_authToken=` lines (same registry: first claim wins). Session end deletes the file with the directory; crash leftovers are swept by the same 30-minute TTL.
+- `@agentoryhq/shared`: `CredentialKind` gains `"npm"`; `NPM_REGISTRY_DEFAULT` (`https://registry.npmjs.org`); credential payload gains `token`/`registry` (ssh-only `port`/`username`/`auth` become optional).
+
+### Notes
+
+- npm goes 0.1.22 → 0.1.24: 0.1.23 existed in git only and was never published separately; both credential features ship together in 0.1.24 (same pattern as 0.1.19 → 0.1.20).
+
+## [0.1.23] - 2026-12-21
+
+### Added
+
+- **Connection credentials (SSH) materialization** (`connection-credentials`, control-plane counterpart in the private repo · ADR-016): SSH profiles are encrypted at rest on the control plane (AES-256-GCM, master key via env) and granted per Agent. The node claims granted credentials via **heartbeat piggyback** (per-item report, ≤ `CREDENTIAL_CLAIMS_PER_HEARTBEAT` = 8 per tick) and materializes them per session:
+  - Private key → session directory (0700) + key file (0600), deleted when the session ends; crash leftovers swept by a 30-minute TTL (`CREDENTIAL_MATERIALIZE_TTL_MS`).
+  - Password / passphrase **never touches disk** — injected as `SSHPASS_n` environment variables into the invoke subprocess; the context given to the agent references variable names only (`SSHPASS="$SSHPASS_1" sshpass -e ssh …`), never secret bodies.
+  - `sshpass` missing → honest `unavailable` with a copy-pasteable install hint; nothing is auto-installed.
+  - Denied / revoked claims surface as honest context lines, never as fabricated success.
+- `@agentoryhq/shared`: credential contract — `CredentialKind` / `CredentialView` / `CredentialGrant` / `CredentialPayload` / `CredentialClaimResult`, `parseCredentialClaims` shape gate, `CREDENTIAL_*` constants.
+- `@agentoryhq/runtime-contract`: `InvokeRequest.env` (additive) — the claude-code adapter merges it into the child-process environment.
+
 ## [0.1.22] - 2026-12-10
 
 ### Fixed
